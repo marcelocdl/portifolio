@@ -44,52 +44,43 @@ Estrutura na VM:
 /var/www/portfolio/
 ├── current -> /var/www/portfolio/releases/<sha>-<run_id>-<attempt>
 └── releases/
-    ├── legacy-site/                 (cópia do site antigo da raiz, ver passo 1.2)
     └── <sha>-<run_id>-<attempt>/    (index.html, assets/, ...)
 ```
 
 ## 1. Preparação da VM (uma única vez)
 
-> Mudança em produção do domínio principal. Fazer com janela própria, seguindo os passos na ordem.
-> Cada passo tem verificação e volta atrás.
+> Mudança em produção do domínio principal. Seguir os passos na ordem; cada um tem verificação
+> e volta atrás.
+
+Situação de partida (dez/2026): `/var/www/marcelolima.dev` tem só um `index.html` provisório
+("marcelolima.dev funcionando!"). Não há site a preservar, então o Nginx da raiz passa a apontar
+direto para a pasta do portfólio. A pasta antiga **não é apagada** (serve de volta atrás).
 
 ### 1.1 Pasta do portfólio
 
-Exemplo com usuário `ubuntu` (o mesmo do preview); adaptar se usar usuário dedicado.
+Exemplo com usuário `ubuntu` (o mesmo do preview); adaptar se usar usuário dedicado. O usuário
+de deploy precisa ser dono da pasta para criar `current` e `current.next`.
 
 ```bash
 sudo install -d -o ubuntu -g www-data -m 755 /var/www/portfolio
 sudo install -d -o ubuntu -g www-data -m 755 /var/www/portfolio/releases
 ```
 
-### 1.2 Release "legacy" com o site atual (evita a raiz ficar fora do ar)
+### 1.2 Apontar o Nginx da raiz para a pasta nova
 
-O workflow confere que o Nginx serve o novo `index.html`. Por isso o Nginx da raiz precisa
-apontar para `/var/www/portfolio/current` **antes** do primeiro deploy. Para não ficar sem site
-nesse intervalo, `current` começa apontando para uma cópia do site atual:
-
-```bash
-# Descobrir a pasta servida hoje pela raiz (anotar o valor de "root"):
-grep -n 'root\|server_name' /etc/nginx/sites-available/marcelolima.dev
-
-ROOT_ATUAL=/caminho/anotado/acima          # ex.: /var/www/marcelolima.dev
-cp -a "$ROOT_ATUAL"/. /var/www/portfolio/releases/legacy-site/
-test -f /var/www/portfolio/releases/legacy-site/index.html && echo OK
-
-ln -sfn /var/www/portfolio/releases/legacy-site /var/www/portfolio/current
-readlink /var/www/portfolio/current       # deve mostrar o caminho absoluto acima
-```
-
-Se o site atual não for estático (proxy para uma aplicação, por exemplo), **parar aqui** e
-revisar o plano: este fluxo assume arquivos estáticos.
-
-### 1.3 Apontar o Nginx da raiz para a pasta nova
+Fazer **logo antes do primeiro deploy** (passo 5): entre este passo e o fim do deploy, a raiz
+fica sem site (erro 404 ou 500), porque `current` ainda não existe. O workflow confere que o Nginx serve o
+`index.html` publicado, por isso a troca precisa vir antes do deploy.
 
 ```bash
 # Backup da config atual (é o rollback deste passo)
-sudo cp -a /etc/nginx/sites-available/marcelolima.dev /etc/nginx/sites-available/marcelolima.dev.bak-$(date +%F)
+sudo cp -a /etc/nginx/sites-available/marcelolima.dev \
+  /etc/nginx/sites-available/marcelolima.dev.bak-$(date +%F)
 
-# Editar SOMENTE a linha "root" do bloco 443 de marcelolima.dev:
+# Conferir o que existe hoje
+grep -n 'server_name\|root\|listen\|location\|try_files' /etc/nginx/sites-available/marcelolima.dev
+
+# No bloco "listen 443" de marcelolima.dev, trocar SOMENTE a linha root:
 #   root /var/www/portfolio/current;
 # e garantir, no mesmo bloco:
 #   index index.html;
@@ -99,15 +90,15 @@ sudo nano /etc/nginx/sites-available/marcelolima.dev
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
-Verificação: `https://marcelolima.dev` continua mostrando o site antigo (agora servido de
-`releases/legacy-site`).
+Verificação: o `nginx -t` passou e, até o primeiro deploy, a resposta abaixo é 404 ou 500
+(com `try_files ... /index.html` e a pasta vazia o Nginx acusa ciclo de redirecionamento; normal):
 
 ```bash
-curl -fsS -k --resolve marcelolima.dev:443:127.0.0.1 https://marcelolima.dev/ | sha256sum
-sha256sum < /var/www/portfolio/releases/legacy-site/index.html   # devem ser iguais
+curl -s -o /dev/null -w '%{http_code}\n' -k --resolve marcelolima.dev:443:127.0.0.1 https://marcelolima.dev/
 ```
 
-Rollback do passo: restaurar o `.bak-<data>`, `sudo nginx -t && sudo systemctl reload nginx`.
+Volta atrás: restaurar o `.bak-<data>` sobre `sites-available/marcelolima.dev` e rodar
+`sudo nginx -t && sudo systemctl reload nginx`; a raiz volta a servir `/var/www/marcelolima.dev`.
 
 ## 2. Cloudflare
 
@@ -144,12 +135,14 @@ GitHub Pro/Team/Enterprise (ver doc do `sauti-studio`).
 ## 5. Operação
 
 1. PR `dev → main`, depois PR `main → prod`, e merge.
+   No **primeiro** deploy, fazer antes o passo 1.2 (troca do Nginx).
 2. **Actions > Build Prod** deve terminar com sucesso (artifact `site-dist`).
 3. **Actions > Deploy Prod > Run workflow**, mantendo *Branch: main*.
 4. Conferir o resumo da execução e `https://marcelolima.dev`.
 
-O primeiro deploy registra `legacy-site` como release anterior: se a conferência falhar, o
-rollback automático volta para o site antigo.
+No primeiro deploy não há release anterior: se a conferência falhar, o rollback automático
+remove `current` (a raiz volta a responder 404/500). Nesse caso, corrigir e rodar o deploy de novo,
+ou usar a volta atrás do passo 1.2 para restaurar a página provisória.
 
 ## Manutenção
 
@@ -162,7 +155,8 @@ mv -Tf /var/www/portfolio/current.next /var/www/portfolio/current
 ```
 
 Limpeza: apagar releases antigas em `releases/`, nunca a de `readlink /var/www/portfolio/current`.
-Manter `legacy-site` até ter certeza de que não será mais necessária.
+Depois que o portfólio estiver estável, `/var/www/marcelolima.dev` (página provisória) e o
+`.bak-<data>` do Nginx podem ser removidos.
 
 ## Validação local
 
