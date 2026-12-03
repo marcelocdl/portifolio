@@ -1,0 +1,247 @@
+name: Deploy Prod
+
+# Deploy exclusivamente manual (Actions > Deploy Prod > Run workflow).
+# Não adicionar gatilhos push, workflow_run, workflow_call ou schedule.
+# O botão deve ser usado com a branch main selecionada (o job é ignorado em
+# qualquer outra). O código publicado é sempre o artifact do build
+# bem-sucedido do HEAD atual da branch prod.
+# O environment "production" também deve aceitar apenas a branch main
+# (ver docs/deploy.md), pois esta condição fica no próprio arquivo.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: prod-deploy
+  cancel-in-progress: false
+
+env:
+  SOURCE_BRANCH: prod
+  BUILD_WORKFLOW: build.yml
+  ARTIFACT_NAME: site-dist
+  # Pasta própria do portfólio (não reutiliza a do site antigo da raiz).
+  SITE_ROOT: /var/www/portfolio
+  SITE_HOST: marcelolima.dev
+
+jobs:
+  deploy:
+    name: Deploy manually to OCI
+    # Só a versão deste workflow na main pode publicar e acessar os secrets.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production
+
+    steps:
+      - name: Find successful build for current prod HEAD
+        id: source
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const branch = process.env.SOURCE_BRANCH;
+            const artifactName = process.env.ARTIFACT_NAME;
+
+            let sha;
+            try {
+              const { data: ref } = await github.rest.git.getRef({ owner, repo, ref: `heads/${branch}` });
+              sha = ref.object.sha;
+            } catch (error) {
+              core.setFailed(`Branch ${branch} not found: ${error.message}`);
+              return;
+            }
+
+            // Filtra pelo SHA exato do HEAD: nunca publica um build antigo.
+            const { data } = await github.rest.actions.listWorkflowRuns({
+              owner, repo,
+              workflow_id: process.env.BUILD_WORKFLOW,
+              branch, event: 'push', status: 'success',
+              head_sha: sha, per_page: 20,
+            });
+            const run = data.workflow_runs.find(r => r.head_sha === sha && r.head_branch === branch);
+            if (!run) {
+              core.setFailed(`No successful Build Prod run for ${branch} HEAD ${sha}. Wait for CI or fix the build.`);
+              return;
+            }
+
+            const { data: artifacts } = await github.rest.actions.listWorkflowRunArtifacts({
+              owner, repo, run_id: run.id, name: artifactName,
+            });
+            const artifact = artifacts.artifacts.find(a => a.name === artifactName);
+            if (!artifact || artifact.expired) {
+              core.setFailed(`Artifact ${artifactName} from run ${run.id} is missing or expired. Re-run Build Prod for ${sha}.`);
+              return;
+            }
+
+            core.setOutput('run_id', String(run.id));
+            core.setOutput('sha', sha);
+            core.info(`Deploying commit ${sha} from build run ${run.id} (${run.html_url})`);
+
+      - name: Download artifact from successful build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: site
+          run-id: ${{ steps.source.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Validate artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f site/index.html
+          test -d site/assets
+
+      - name: Configure SSH
+        shell: bash
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.OCI_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.OCI_SSH_KNOWN_HOSTS }}
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+        run: |
+          set -euo pipefail
+          # Valida formato antes de usar os valores em comandos.
+          [[ "$OCI_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || { echo 'OCI_HOST missing or invalid.' >&2; exit 1; }
+          [[ "$OCI_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || { echo 'OCI_USER missing or invalid.' >&2; exit 1; }
+          test -n "$SSH_PRIVATE_KEY" || { echo 'OCI_SSH_PRIVATE_KEY missing.' >&2; exit 1; }
+          test -n "$SSH_KNOWN_HOSTS" || { echo 'OCI_SSH_KNOWN_HOSTS missing.' >&2; exit 1; }
+          umask 077
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$RUNNER_TEMP/deploy_key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
+
+      - name: Upload and activate release
+        id: activate
+        shell: bash
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          RELEASE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          SSH_CMD="ssh -i $RUNNER_TEMP/deploy_key -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15"
+          TARGET="${OCI_USER}@${OCI_HOST}"
+          RELEASE_RE="^${SITE_ROOT//./\\.}/releases/[A-Za-z0-9_-]+$"
+          # Nome único por execução: nunca sobrescreve a release ativa,
+          # mesmo ao republicar o mesmo SHA.
+          RELEASE_NAME="${RELEASE_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          RELEASE="${SITE_ROOT}/releases/${RELEASE_NAME}"
+          echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
+
+          # Registra a release ativa antes da troca, para permitir rollback.
+          # Vazio = primeiro deploy (current ainda não existe).
+          PREVIOUS=$($SSH_CMD "$TARGET" \
+            "if [ -L '${SITE_ROOT}/current' ]; then readlink '${SITE_ROOT}/current'; elif [ -e '${SITE_ROOT}/current' ]; then echo NOT_A_SYMLINK; fi")
+          if [[ -n "$PREVIOUS" && ! "$PREVIOUS" =~ $RELEASE_RE ]]; then
+            echo "Current release '$PREVIOUS' is not an absolute symlink to ${SITE_ROOT}/releases/<name>; aborting before any change." >&2
+            exit 1
+          fi
+          echo "previous=$PREVIOUS" >> "$GITHUB_OUTPUT"
+          echo "Previous release: ${PREVIOUS:-<none, first deploy>}"
+
+          # O usuário remoto escreve apenas em SITE_ROOT. Sem sudo e sem alterar o Nginx.
+          $SSH_CMD "$TARGET" "test -d '${SITE_ROOT}/releases' && mkdir '$RELEASE'"
+          rsync -rltz --delete --chmod=D755,F644 -e "$SSH_CMD" site/ "$TARGET:$RELEASE/"
+
+          # A partir daqui, current pode apontar para a nova release: o rollback passa a valer.
+          echo "swapped=true" >> "$GITHUB_OUTPUT"
+          # Troca atômica do symlink somente após o upload completo.
+          $SSH_CMD "$TARGET" \
+            "test -f '$RELEASE/index.html' && ln -sfn '$RELEASE' '${SITE_ROOT}/current.next' && mv -Tf '${SITE_ROOT}/current.next' '${SITE_ROOT}/current'"
+
+      - name: Check deployed site on origin
+        id: check
+        shell: bash
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+        run: |
+          set -euo pipefail
+          SSH_CMD="ssh -i $RUNNER_TEMP/deploy_key -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15"
+          expected=$(sha256sum site/index.html | cut -d' ' -f1)
+          # -k: o certificado Origin CA não é confiável fora da Cloudflare; aqui só validamos o Nginx local.
+          served=$($SSH_CMD "${OCI_USER}@${OCI_HOST}" \
+            "curl -fsS -k --retry 3 --max-time 10 --resolve ${SITE_HOST}:443:127.0.0.1 https://${SITE_HOST}/ | sha256sum" | cut -d' ' -f1)
+          if [[ "$served" != "$expected" ]]; then
+            echo "Served index.html does not match the deployed artifact (expected $expected, got $served)." >&2
+            exit 1
+          fi
+          echo "Origin serves the new release."
+
+      - name: Roll back to previous release
+        # Executa se qualquer passo falhar depois que a troca do symlink pode ter ocorrido.
+        if: failure() && steps.activate.outputs.swapped == 'true'
+        shell: bash
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          RELEASE: ${{ steps.activate.outputs.release }}
+          PREVIOUS: ${{ steps.activate.outputs.previous }}
+        run: |
+          set -euo pipefail
+          SSH_CMD="ssh -i $RUNNER_TEMP/deploy_key -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15"
+          TARGET="${OCI_USER}@${OCI_HOST}"
+          RELEASE_RE="^${SITE_ROOT//./\\.}/releases/[A-Za-z0-9_-]+$"
+          [[ "$RELEASE" =~ $RELEASE_RE ]]
+          [[ -z "$PREVIOUS" || "$PREVIOUS" =~ $RELEASE_RE ]]
+
+          current=$($SSH_CMD "$TARGET" "readlink '${SITE_ROOT}/current' || true")
+          if [[ "$current" == "$PREVIOUS" ]]; then
+            echo "current still points to the previous release (${PREVIOUS:-none}); nothing to roll back."
+            exit 0
+          fi
+          if [[ "$current" != "$RELEASE" ]]; then
+            # Alguém alterou current fora deste workflow: não sobrescrever.
+            echo "::error::current points to '$current', not to this run's release; manual check required."
+            exit 1
+          fi
+
+          # A release que falhou é mantida em releases/ para diagnóstico.
+          if [[ -z "$PREVIOUS" ]]; then
+            # Primeiro deploy: volta ao estado anterior (sem current).
+            $SSH_CMD "$TARGET" "rm -f '${SITE_ROOT}/current'"
+            echo "::warning::First deploy failed verification; current removed (no previous release)."
+          else
+            $SSH_CMD "$TARGET" \
+              "test -f '$PREVIOUS/index.html' && ln -sfn '$PREVIOUS' '${SITE_ROOT}/current.next' && mv -Tf '${SITE_ROOT}/current.next' '${SITE_ROOT}/current'"
+            expected=$($SSH_CMD "$TARGET" "sha256sum < '$PREVIOUS/index.html'" | cut -d' ' -f1)
+            served=$($SSH_CMD "$TARGET" \
+              "curl -fsS -k --retry 3 --max-time 10 --resolve ${SITE_HOST}:443:127.0.0.1 https://${SITE_HOST}/ | sha256sum" | cut -d' ' -f1)
+            if [[ "$served" != "$expected" ]]; then
+              echo "::error::Rolled back to $PREVIOUS, but origin does not serve it correctly. Manual intervention required."
+              exit 1
+            fi
+            echo "::warning::Deploy failed verification; rolled back to $PREVIOUS."
+          fi
+          {
+            echo "### Prod rollback"
+            echo "- Failed release: \`${RELEASE}\` (kept for diagnosis)"
+            echo "- Active release: \`${PREVIOUS:-none (first deploy)}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Summary
+        if: success()
+        shell: bash
+        env:
+          RELEASE_SHA: ${{ steps.source.outputs.sha }}
+          BUILD_RUN_ID: ${{ steps.source.outputs.run_id }}
+          RELEASE: ${{ steps.activate.outputs.release }}
+          PREVIOUS: ${{ steps.activate.outputs.previous }}
+        run: |
+          {
+            echo "### Prod deployed"
+            echo "- URL: https://${SITE_HOST}"
+            echo "- Commit: \`${RELEASE_SHA}\`"
+            echo "- Build run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN_ID}"
+            echo "- Release: \`${RELEASE}\`"
+            echo "- Previous release: \`${PREVIOUS:-none}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove SSH credentials
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/deploy_key" "$RUNNER_TEMP/known_hosts"

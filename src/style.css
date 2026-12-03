@@ -1,0 +1,78 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * Temas. Cada variável guarda canais RGB ("R G B") para o Tailwind aplicar opacidade.
+ * O tema é definido em <html data-theme="..."> (ver index.html e composables/useTheme.ts).
+ * Contraste mínimo do texto corrido: AA (4.5:1) em claro/escuro, AAA (7:1) no alto contraste.
+ */
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+  --t-bg: 11 14 20;           /* #0b0e14 */
+  --t-surface: 16 20 27;      /* #10141b */
+  --t-border: 34 40 50;       /* #222832 */
+  --t-fg: 241 245 249;        /* slate-100 */
+  --t-text: 148 163 184;      /* slate-400 */
+  --t-muted: 140 153 173;     /* 6.1:1 sobre bg */
+  --t-faint: 115 128 148;     /* 4.6:1 (AA) */
+  --t-accent: 52 211 153;     /* emerald-400 */
+  --t-on-accent: 11 14 20;
+  --t-string: 252 211 77;     /* amber-300 */
+  --t-key: 56 189 248;        /* sky-400 */
+  --t-keyword: 244 114 182;   /* pink-400 */
+  --t-tag: 103 232 249;       /* cyan-300 */
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+  --t-bg: 250 250 249;        /* stone-50 */
+  --t-surface: 255 255 255;
+  --t-border: 226 232 240;    /* slate-200 */
+  --t-fg: 15 23 42;           /* slate-900 */
+  --t-text: 71 85 105;        /* slate-600 */
+  --t-muted: 85 99 120;       /* 6.0:1 */
+  --t-faint: 100 116 139;     /* slate-500, 4.6:1 (AA) */
+  --t-accent: 4 120 87;       /* emerald-700 */
+  --t-on-accent: 255 255 255;
+  --t-string: 180 83 9;       /* amber-700 */
+  --t-key: 3 105 161;         /* sky-700 */
+  --t-keyword: 190 24 93;     /* pink-700 */
+  --t-tag: 14 116 144;        /* cyan-700 */
+}
+
+[data-theme='contrast'] {
+  color-scheme: dark;
+  --t-bg: 0 0 0;
+  --t-surface: 0 0 0;
+  --t-border: 255 255 255;
+  --t-fg: 255 255 255;
+  --t-text: 255 255 255;
+  --t-muted: 230 230 230;
+  --t-faint: 210 210 210;
+  --t-accent: 0 255 156;
+  --t-on-accent: 0 0 0;
+  --t-string: 255 230 0;
+  --t-key: 125 220 255;
+  --t-keyword: 255 160 220;
+  --t-tag: 160 255 255;
+}
+
+@layer base {
+  html { scroll-behavior: smooth; }
+  body { @apply bg-term-bg text-term-text antialiased; }
+  ::selection { @apply bg-term-accent/30 text-term-fg; }
+  :focus-visible { @apply outline outline-2 outline-offset-2 outline-term-accent; }
+  [data-theme='contrast'] a:not(.btn) { @apply underline underline-offset-4; }
+  [data-theme='contrast'] .window { @apply border-2; }
+}
+
+/* Revelação ao rolar (diretiva v-reveal) */
+.reveal { opacity: 0; transform: translateY(16px); transition: opacity .7s ease, transform .7s ease; }
+.reveal.is-visible { opacity: 1; transform: none; }
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .reveal { opacity: 1; transform: none; transition: none; }
+  .animate-blink { animation: none !important; }
+}
